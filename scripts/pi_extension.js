@@ -22,7 +22,10 @@ function note(_event, ctx) {
   if (key === noted) return;
   let result;
   try {
-    result = spawnSync("python3", [script, "hook", "pi"], {
+    // Windows has the py launcher rather than python3.
+    const windows = process.platform === "win32";
+    result = spawnSync(windows ? "py" : "python3", [...(windows ? ["-3"] : []), script, "hook", "pi"], {
+      windowsHide: true,
       input: JSON.stringify({
         hook_event_name: "SessionStart",
         session_id: id,

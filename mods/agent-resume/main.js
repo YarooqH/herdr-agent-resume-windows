@@ -4,7 +4,7 @@
 // then says what came back in a toast and closes.
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, exec, appHome, theme, props, closeOverlay, notify } from "herdr";
+import { checking, exec, appHome, theme, props, closeOverlay, notify, window as appWindow } from "herdr";
 import { summary } from "./summary.js";
 
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -17,7 +17,12 @@ export default class AgentResume extends View {
     cx.spawn(async (cx) => {
       try {
         const script = `${appHome()}/mods/agent-resume/agent_resume.py`;
-        const r = await exec("python3", [script, "resume"]);
+        // Windows has the py launcher rather than python3. A pass can wait 12 s for
+        // restored shells and 5 s more to check the agents came up, past exec's 30 s default.
+        const [python, args] = appWindow()?.platform === "windows"
+          ? ["py", ["-3", script, "resume"]]
+          : ["python3", [script, "resume"]];
+        const r = await exec(python, args, { timeout: 60000 });
         let out;
         try {
           out = JSON.parse(r.stdout);
