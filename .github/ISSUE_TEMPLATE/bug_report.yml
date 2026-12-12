@@ -24,7 +24,7 @@ body:
       label: How you resume
       options:
         - Ctrl+Shift+R
-        - Automatic (installed with --auto)
+        - Automatic (installed with --auto, Linux/macOS)
     validations:
       required: true
   - type: input
@@ -32,7 +32,7 @@ body:
     attributes:
       label: Herdr versions
       description: Output of `herdr-app --version` and `hc --version`
-      placeholder: herdr-app 0.1.11, hc 0.1.16
+      placeholder: herdr-app 0.1.21, hc 0.1.23
     validations:
       required: true
   - type: input
@@ -40,7 +40,7 @@ body:
     attributes:
       label: Agent versions
       description: "`claude --version` and/or `codex --version`"
-      placeholder: Claude Code 2.1.316, codex 0.165.0
+      placeholder: Claude Code 2.1.346, codex 0.165.0
     validations:
       required: true
   - type: input
@@ -55,6 +55,7 @@ body:
     attributes:
       label: Operating system
       options:
+        - Windows
         - Linux
         - macOS
     validations:
@@ -64,14 +65,14 @@ body:
     attributes:
       label: Shell
       description: The shell your Herdr terminals run, with its version
-      placeholder: fish 4.0.2
+      placeholder: Windows PowerShell 5.1, PowerShell 7.5, cmd, fish 4.0.2
     validations:
       required: true
   - type: textarea
     id: status
     attributes:
       label: What a pass would do
-      description: Output of `python3 ~/.config/herdr-app/mods/agent-resume/agent_resume.py status`
+      description: "Output of `py -3 $env:USERPROFILE\\.config\\herdr-app\\mods\\agent-resume\\agent_resume.py status` (Windows) or `python3 ~/.config/herdr-app/mods/agent-resume/agent_resume.py status`"
       render: json
   - type: textarea
     id: log

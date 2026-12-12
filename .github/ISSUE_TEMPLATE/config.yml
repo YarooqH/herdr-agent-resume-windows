@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Report a security problem
+    url: https://github.com/YarooqH/herdr-agent-resume-windows/security/advisories/new
+    about: Please report vulnerabilities privately, not as an issue.
   - name: Herdr itself
     url: https://herdr.dev
     about: Problems with Herdr's own windows, terminals or mod API belong to Herdr, not this mod.
