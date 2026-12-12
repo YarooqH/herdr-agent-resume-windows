@@ -22,6 +22,11 @@ This brings agent sessions back, the way the Herdr TUI did:
                       terminal lives on, so a session you quit stays quit
 
 Standard library only (Python 3.8+). `resume` and `status` print JSON.
+
+On Windows: process data from the Win32 API (Toolhelp snapshots, command lines via
+NtQueryInformationProcess), msvcrt locks, an uptime-based boot id, and PowerShell or
+cmd resume commands. Automatic resume (`here`, `after`, `launch-kiro`) needs POSIX job
+control, so on Windows those commands do nothing and Ctrl+Shift+R is the way in.
 """
 import glob
 import hashlib
@@ -104,7 +109,17 @@ HOME_VARS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 MAX_ARGS = 64
 MAX_ARG_LEN = 1024
 AGENT_NAMES = set().union(*(a["names"] for a in AGENTS.values()))
-SHELLS = {"fish", "bash", "zsh", "sh", "dash", "ksh", "mksh"}
+SHELLS = {"fish", "bash", "zsh", "sh", "dash", "ksh", "mksh", "powershell", "pwsh", "cmd"}
+WINDOWS = os.name == "nt"
+# Script runtimes: their agent is named by the script they run (node ...\codex.js).
+RUNTIMES = {"node", "bun", "deno"}
+# npm package folders whose entry script has a generic name (pi: dist/bundle/cli.js).
+PACKAGE_HINTS = {"pi-coding-agent": "pi", "claude-code": "claude"}
+# Windows: typed between PowerShell single quotes (doubled) or cmd double quotes.
+WIN_PATH_RE = re.compile(r'^(?:[A-Za-z]:\\|\\\\)[^"\x00-\x1f\x7f]*$')
+CMD_PATH_RE = re.compile(r'^(?:[A-Za-z]:\\|\\\\)[^"%\x00-\x1f\x7f]*$')
+PS_ARG_RE = re.compile(r'^[^"`\x00-\x1f\x7f]*$')
+CMD_ARG_RE = re.compile(r'^[^"%^&|<>\x00-\x1f\x7f]*$')
 # 8–128 characters. Pi custom ids may contain "_" and "."; Kiro V3 ids look like sess_<uuid>.
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
 # Typed into a shell between single quotes: no quotes, backslashes or control characters.
@@ -130,6 +145,148 @@ class HcError(Exception):
 
 
 # ---------------------------------------------------------------- processes
+
+if WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
+                    ("Buffer", ctypes.c_void_p)]
+
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.GetTickCount64.restype = ctypes.c_ulonglong
+    _k32.LocalFree.argtypes = [ctypes.c_void_p]
+    _ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p,
+                                                 ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    _ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    _shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    _shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+
+_QUERY = 0x1000         # PROCESS_QUERY_LIMITED_INFORMATION
+_SYNCHRONIZE = 0x100000
+_STILL_ACTIVE = 259
+_FILETIME_EPOCH = 116444736000000000  # 1970-01-01 in 100 ns ticks since 1601
+_win_cache = {"at": -1.0, "table": {}}
+
+
+def _win_table():
+    """{pid: (ppid, exe)} from a Toolhelp snapshot, reused for half a second."""
+    now = time.monotonic()
+    if now - _win_cache["at"] < 0.5:
+        return _win_cache["table"]
+    table = {}
+    snap = _k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if snap and snap != wintypes.HANDLE(-1).value:
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                table[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+                ok = _k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            _k32.CloseHandle(snap)
+    _win_cache.update(at=now, table=table)
+    return table
+
+
+def _win_open(pid, access=_QUERY):
+    return _k32.OpenProcess(access, False, pid) if pid and pid > 0 else None
+
+
+def _win_start(pid):
+    """Creation time as a FILETIME integer, or None."""
+    handle = _win_open(pid)
+    if not handle:
+        return None
+    try:
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return times[0].value
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def _win_argv(pid):
+    """A process's argv from its command line, or None."""
+    handle = _win_open(pid)
+    if not handle:
+        return None
+    try:
+        size = ctypes.c_ulong(0)
+        _ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))  # ProcessCommandLineInformation
+        if not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if _ntdll.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(size)) != 0:
+            return None
+        text = _UNICODE_STRING.from_buffer(buf)
+        line = ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Buffer else ""
+    finally:
+        _k32.CloseHandle(handle)
+    if not line:
+        return None
+    count = ctypes.c_int(0)
+    parts = _shell32.CommandLineToArgvW(line, ctypes.byref(count))
+    if not parts:
+        return None
+    try:
+        return [parts[i] for i in range(count.value)]
+    finally:
+        _k32.LocalFree(parts)
+
+
+def _script_names(args):
+    """Agent names in what a runtime runs: the script's stem and known package folders."""
+    out = set()
+    for arg in args:
+        if not isinstance(arg, str) or arg.startswith("-"):
+            continue
+        parts = [p for p in re.split(r"[\\/]+", arg) if p]
+        if parts:
+            out |= _names(parts[-1])
+        out |= {PACKAGE_HINTS[p.lower()] for p in parts if p.lower() in PACKAGE_HINTS}
+        break  # only the script itself, not its arguments
+    return out
+
+
+def _proc_windows(pid):
+    row = _win_table().get(pid)
+    if not row:
+        return None
+    ppid, exe = row
+    start = _win_start(pid)
+    parent_start = _win_start(ppid) if ppid else None
+    if start is not None and parent_start is not None and parent_start > start:
+        ppid = 0  # the real parent is gone and its pid was reused
+    names = _names(exe)
+    if names & RUNTIMES:
+        names |= _script_names((_win_argv(pid) or [])[1:])
+    return {"ppid": ppid, "names": names, "start": start}
+
 
 def _proc_linux(pid):
     try:
@@ -162,19 +319,34 @@ def _proc_ps(pid):
 
 
 def _names(*raw):
-    return {os.path.basename(n.strip()).lstrip("-") for n in raw if n and n.strip()}
+    names = {os.path.basename(n.strip()).lstrip("-") for n in raw if n and n.strip()}
+    if WINDOWS:
+        names = {re.sub(r"\.(exe|cmd|bat|ps1|js|mjs|cjs)$", "", n.replace("\\", "/").rsplit("/", 1)[-1].lower())
+                 for n in names}
+    return names
 
 
 def proc(pid):
     """{ppid, names, start} of a process, or None when it's gone."""
     if not isinstance(pid, int) or pid <= 0:
         return None
+    if WINDOWS:
+        return _proc_windows(pid)
     if os.path.isdir("/proc/self"):
         return _proc_linux(pid)
     return _proc_ps(pid)
 
 
 def alive(pid):
+    if WINDOWS:
+        handle = _win_open(pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = wintypes.DWORD()
+            return bool(_k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == _STILL_ACTIVE
+        finally:
+            _k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -192,6 +364,14 @@ def find_agent(agent, pid, lookup=proc):
         if not info:
             return None
         if info["names"] & names:
+            if WINDOWS:
+                # npm shims run the agent under a wrapper of the same name (node codex.js ->
+                # codex.exe): the outermost one is what the terminal runs.
+                for _ in range(8):
+                    up = lookup(info["ppid"]) if info["ppid"] and info["ppid"] > 1 else None
+                    if not up or not up["names"] & names:
+                        break
+                    pid, info = info["ppid"], up
             return pid
         pid = info["ppid"]
     return None
@@ -242,6 +422,8 @@ def shell_age(pid):
     info = proc(pid)
     if not info or info.get("start") is None:
         return None
+    if WINDOWS:
+        return time.time() - (info["start"] - _FILETIME_EPOCH) / 1e7
     try:
         with open("/proc/stat") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
@@ -252,6 +434,15 @@ def shell_age(pid):
 
 def wait_exit(pid):
     """Block until `pid` exits."""
+    if WINDOWS:
+        handle = _win_open(pid, _SYNCHRONIZE)
+        if not handle:
+            return
+        try:
+            _k32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        finally:
+            _k32.CloseHandle(handle)
+        return
     if hasattr(os, "pidfd_open"):
         try:
             fd = os.pidfd_open(pid)
@@ -271,6 +462,9 @@ def wait_exit(pid):
 
 def boot_id():
     """Something that changes with every boot, or None."""
+    if WINDOWS:
+        # Seconds since 1970 at boot; compared with some slack (see same_boot).
+        return "winboot:%d" % int(time.time() - _k32.GetTickCount64() / 1000)
     try:
         with open("/proc/sys/kernel/random/boot_id") as f:
             return f.read().strip() or None
@@ -289,6 +483,11 @@ def boot_id():
 def proc_argv(pid):
     """A process's argv, or None where it can't be read exactly (only Linux has
     /proc/<pid>/cmdline; `ps` joins the words with spaces)."""
+    if WINDOWS:
+        argv = _win_argv(pid)
+        if argv and _names(argv[0]) & RUNTIMES:
+            argv = argv[1:]  # node codex.js --flags: the script stands in for argv[0]
+        return argv
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             raw = f.read()
@@ -343,7 +542,13 @@ def flat(groups):
 # ---------------------------------------------------------------- herdr-core
 
 def hc_path():
+    if WINDOWS:
+        local = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-core", "hc.exe")
+        return shutil.which("hc") or local
     return shutil.which("hc") or os.path.expanduser("~/.local/bin/hc")
+
+
+NO_WINDOW = {"creationflags": 0x08000000} if WINDOWS else {}  # CREATE_NO_WINDOW
 
 
 def hc(args, plain=False, timeout=10):
@@ -354,7 +559,8 @@ def hc(args, plain=False, timeout=10):
         env.pop("HC_TERMINAL_ID", None)
         env.pop("HC_SCOPE", None)
     try:
-        r = subprocess.run([hc_path(), *args], capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run([hc_path(), *args], capture_output=True, text=True, timeout=timeout, env=env,
+                           encoding="utf-8", errors="replace", **NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as error:
         raise HcError(f"hc {args[0]}: {error}") from error
     if r.returncode != 0:
@@ -447,6 +653,11 @@ def log(event, **fields):
 
 
 def runtime_dir():
+    if WINDOWS:
+        import tempfile
+        folder = os.path.join(tempfile.gettempdir(), f"herdr-agent-resume-{os.environ.get('USERNAME', 'user')}")
+        os.makedirs(folder, exist_ok=True)
+        return folder
     base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     folder = os.path.join(base, f"herdr-agent-resume-{os.getuid()}")
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -455,14 +666,34 @@ def runtime_dir():
 
 def runtime_lock(name):
     """An exclusive lock held until this process exits, or None if someone holds it."""
-    import fcntl
     fd = os.open(os.path.join(runtime_dir(), name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    if WINDOWS:
+        import msvcrt
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+    import fcntl
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
         return None
     return fd
+
+
+def runtime_unlock(fd):
+    """Release a runtime_lock before the process ends."""
+    if WINDOWS:
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    os.close(fd)
 
 
 # ---------------------------------------------------------------- hook
@@ -607,9 +838,17 @@ def remember(term, agent, session, cwd, transcript, agent_pid, shell, watcher=Tr
         label["args"] = flat(launch_flags(agent, launch_args if launch_args is not None else argv[1:]))
     hc(["label", term, f"{LABEL}={json.dumps(label, separators=(',', ':'), ensure_ascii=False)}"], timeout=HOOK_HC_TIMEOUT)
     if watcher:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch", term, str(agent_pid), str(shell)],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True, start_new_session=True)
+        argv = [sys.executable, os.path.abspath(__file__), "watch", term, str(agent_pid), str(shell)]
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                 "close_fds": True}
+        if WINDOWS:
+            detached = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            try:  # CREATE_BREAKAWAY_FROM_JOB: outlive an agent that kills its hook's job
+                subprocess.Popen(argv, creationflags=detached | 0x01000000, **quiet)
+            except OSError:
+                subprocess.Popen(argv, creationflags=detached, **quiet)
+        else:
+            subprocess.Popen(argv, start_new_session=True, **quiet)
 
 
 def claude_session_of(pid, home=None):
@@ -681,9 +920,19 @@ def watch(term, agent_pid, shell):
 
 # ---------------------------------------------------------------- resume
 
+def same_boot(a, b):
+    """Windows boot ids are derived from the uptime clock: allow two minutes of drift."""
+    if a.startswith("winboot:") and b.startswith("winboot:"):
+        try:
+            return abs(int(a[8:]) - int(b[8:])) <= 120
+        except ValueError:
+            return False
+    return a == b
+
+
 def lost(terminal, label, boot):
     """True when the program the agent ran under is gone: another boot, or another process."""
-    if boot and label.get("boot") and label["boot"] != boot:
+    if boot and label.get("boot") and not same_boot(label["boot"], boot):
         return True
     return terminal.get("pid") != label.get("shell")
 
@@ -719,9 +968,48 @@ def _quote(arg):
     return arg if re.match(r"^[A-Za-z0-9_@%+=:,./-]+$", arg) else f"'{arg}'"
 
 
-def command(label):
+def shell_kind(terminal):
+    """How to write a command for the terminal's shell: "ps", "cmd" or "posix"."""
+    names = _names((terminal.get("foreground") or {}).get("name") or "")
+    if names & {"powershell", "pwsh"}:
+        return "ps"
+    if "cmd" in names:
+        return "cmd"
+    return "posix"
+
+
+def _ps_quote(arg):
+    return arg if re.match(r"^[A-Za-z0-9_+=:./\\-]+$", arg) and not arg.startswith("@") else "'" + arg.replace("'", "''") + "'"
+
+
+def _cmd_quote(arg):
+    return arg if re.match(r"^[A-Za-z0-9_+=:,./\\-]+$", arg) else f'"{arg}"'
+
+
+def windows_command(label, kind):
+    """PowerShell or cmd: change to the session's folder, then resume."""
+    cwd = label.get("cwd")
+    path_re, arg_re = (WIN_PATH_RE, PS_ARG_RE) if kind == "ps" else (CMD_PATH_RE, CMD_ARG_RE)
+    if label["agent"] == "kiro" or not isinstance(cwd, str) or not path_re.match(cwd):
+        return None
+    env = label.get("env") or {}
+    if any(not path_re.match(v) for v in env.values()):
+        return None
+    groups = [g for g in launch_flags(label["agent"], label.get("args") or []) if all(arg_re.match(a) for a in g)]
+    argv = AGENTS[label["agent"]]["argv"](label["session"]) + flat(groups)
+    if kind == "ps":
+        sets = "".join(f"$env:{k}='" + v.replace("'", "''") + "'; " for k, v in env.items())
+        return (f"Set-Location -LiteralPath {_ps_quote(cwd)}; if ($?) {{ {sets}"
+                + " ".join(_ps_quote(a) for a in argv) + " }")
+    sets = "".join(f'set "{k}={v}" && ' for k, v in env.items())
+    return f'cd /d "{cwd}" && {sets}' + " ".join(_cmd_quote(a) for a in argv)
+
+
+def command(label, kind="posix"):
     """What to type, or None when the folder (or the agent's config folder) can't be
     typed safely."""
+    if kind in ("ps", "cmd"):
+        return windows_command(label, kind)
     cwd = label.get("cwd")
     if not isinstance(cwd, str) or not TYPABLE_PATH_RE.match(cwd):
         return None
@@ -756,7 +1044,7 @@ def plan(terminals, boot, folder_ok=os.path.isdir, file_ok=os.path.isfile):
         key = (label["agent"], label["session"])
         item = {"terminal": terminal["address"], "where": (terminal.get("labels") or {}).get("where"),
                 "agent": label["agent"], "session": label["session"], "cwd": label.get("cwd")}
-        typed = command(label)
+        typed = command(label, shell_kind(terminal))
         if key in still_open:
             reason = "open in another terminal"
         elif key in taken:
@@ -915,7 +1203,7 @@ def claim(agent, session):
             f.write(stamp)
         return True
     finally:
-        os.close(lock)
+        runtime_unlock(lock)
 
 
 def decide_here(terminal, shell_pid, boot, folder_ok=os.path.isdir, file_ok=os.path.isfile):
@@ -1122,7 +1410,7 @@ def after(code, env=None):
     except OSError:
         return None
     finally:
-        os.close(lock)
+        runtime_unlock(lock)
     if ran > QUICK_EXIT:
         return None
     log("failed", terminal=term, agent=label["agent"], session=label["session"], code=code)
@@ -1133,7 +1421,15 @@ def after(code, env=None):
 # ---------------------------------------------------------------- CLI
 
 def main(argv):
+    if WINDOWS:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+            sys.stdin.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     command_name = argv[1] if len(argv) > 1 else "status"
+    if WINDOWS and command_name in ("here", "after", "launch-kiro"):
+        return 0  # automatic resume needs POSIX job control
     if command_name == "launch-kiro":
         try:
             return launch_kiro(argv[2] if len(argv) > 2 else "")
