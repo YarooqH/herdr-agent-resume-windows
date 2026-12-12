@@ -55,6 +55,37 @@ jobs:
           assert "Agent resume for the Herdr app" in result.stderr, result.stderr
           PY
 
+  windows:
+    name: Windows (Python ${{ matrix.python }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      # The POSIX tests skip themselves here; tests/test_windows.py runs, Win32 calls included.
+      - run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: The script starts and prints its usage
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          result = subprocess.run(
+              [sys.executable, "mods/agent-resume/agent_resume.py", "help"],
+              capture_output=True, text=True,
+          )
+          assert result.returncode == 2, result
+          assert "Agent resume for the Herdr app" in result.stderr, result.stderr
+      - name: Syntax-check the Pi extension
+        run: node --check scripts/pi_extension.js
+
   shells:
     name: Startup lines parse (fish, bash, zsh)
     runs-on: ubuntu-latest

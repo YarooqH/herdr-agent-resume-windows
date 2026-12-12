@@ -9,6 +9,11 @@ import time
 import unittest
 from unittest import mock
 
+if os.name == "nt":
+    # These cover the Linux and macOS behaviour (POSIX paths, /proc, automatic resume in
+    # fish/bash/zsh). CI runs them there; tests/test_windows.py covers Windows.
+    raise unittest.SkipTest("POSIX behaviour; see tests/test_windows.py for Windows")
+
 spec = importlib.util.spec_from_file_location("agent_resume", Path(__file__).parents[1] / "mods/agent-resume/agent_resume.py")
 ar = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ar)
