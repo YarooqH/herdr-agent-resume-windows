@@ -139,6 +139,12 @@ class OtherAgentHookTests(unittest.TestCase):
 
 
 class ShellTests(unittest.TestCase):
+    def setUp(self):
+        # Shell startup lines are for Linux and macOS; Windows has none (tests/test_windows.py).
+        patch = mock.patch.object(installer, "WINDOWS", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     SCRIPT = "/app/mods/agent-resume/agent_resume.py"
 
     def test_block_is_added_once_and_removed_cleanly(self):

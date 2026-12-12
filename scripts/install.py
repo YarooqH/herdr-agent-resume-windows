@@ -10,7 +10,8 @@
   Pi gets an extension in ~/.pi/agent/extensions/;
 - notes Claude Code sessions that are already running (`agent_resume.py adopt`);
 - with `--auto`, adds a few lines to fish, bash and zsh's startup files so a restored
-  terminal starts its agent again by itself (`--no-auto` takes them out).
+  terminal starts its agent again by itself (`--no-auto` takes them out). Not on Windows,
+  where Ctrl+Shift+R is the way to resume.
 
 No layout change is needed. `--uninstall` takes all of it out again.
 """
@@ -18,20 +19,26 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD_NAME = "agent-resume"
 PACKAGE = "herdr-agent-resume"
-VERSION = "0.4.2"
+VERSION = "0.4.2-windows.1"
 MARKER = ".agent-resume-install.json"
 FILES = ("main.js", "summary.js", "mod.json", "agent_resume.py")
 GENERATED = {"gpui-kit.d.ts", "jsconfig.json", "__pycache__"}
-HOOK_TAG = "agent_resume.py' hook "
+WINDOWS = os.name == "nt"
+# The installed hooks run the script as `python3 '<path>' hook <agent>` (POSIX) or
+# `py -3 "<path>" hook <agent>` (Windows); hand-written ones may leave the quotes out.
+HOOK_RE = re.compile(r"agent_resume\.py['\"]? hook ")
+PYTHON = ["py", "-3"] if WINDOWS else ["python3"]
 BEGIN, END = "# >>> agent-resume >>>", "# <<< agent-resume <<<"
 ABOUT = ("# Agent resume (herdr-agent-resume): a restored Herdr terminal starts its agent again.\n"
          "# Set AGENT_RESUME_AUTO=0 to pause it; `install.py --no-auto` removes these lines.\n")
@@ -77,7 +84,8 @@ def digest(path):
 
 def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".agent-resume-", delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                                     prefix=".agent-resume-", delete=False) as stream:
         json.dump(value, stream, indent=2, ensure_ascii=False)
         stream.write("\n")
         temp = Path(stream.name)
@@ -107,12 +115,20 @@ def remove_keys(existing, snippet):
     return merged
 
 
-def hook_command(script, agent):
+def hook_command(script, agent, windows=None):
+    if WINDOWS if windows is None else windows:
+        # Double quotes and forward slashes read the same in cmd, PowerShell and Git Bash,
+        # whichever one the agent runs its hooks with. Windows paths can't hold a `"`.
+        return f'py -3 "{Path(script).as_posix()}" hook {agent}'
     return f"python3 '{script}' hook {agent}"
 
 
+def our_command(command):
+    return bool(HOOK_RE.search(str(command)))
+
+
 def is_ours(group):
-    return any(HOOK_TAG in str(h.get("command", "")) for h in group.get("hooks", []) if isinstance(h, dict))
+    return any(our_command(h.get("command", "")) for h in group.get("hooks", []) if isinstance(h, dict))
 
 
 def add_hook(config, command):
@@ -127,7 +143,7 @@ def add_hook(config, command):
     if ours:
         for group in ours:
             for h in group.get("hooks", []):
-                if HOOK_TAG in str(h.get("command", "")):
+                if our_command(h.get("command", "")):
                     h["command"] = command
         return merged
     groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
@@ -179,9 +195,12 @@ def with_block(text, block):
     return text + ("\n" if text else "") + block
 
 
-def shell_files(home):
-    """(shell, startup file) for each shell set up here. fish gets a file of its own."""
+def shell_files(home, windows=None):
+    """(shell, startup file) for each shell set up here. fish gets a file of its own.
+    None on Windows: automatic resume needs POSIX job control."""
     out = []
+    if WINDOWS if windows is None else windows:
+        return out
     fish = home / ".config" / "fish"
     if fish.is_dir():
         out.append(("fish", fish / "conf.d" / "agent-resume.fish"))
@@ -198,7 +217,7 @@ def shell_changes(home, script, mode):
     or "refresh" (update lines already there, add none)."""
     changes = []
     for shell, path in shell_files(home):
-        old = path.read_text() if path.exists() else ""
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
         if mode == "remove" or (mode == "refresh" and BEGIN not in old):
             new = without_block(old)
         else:
@@ -221,7 +240,8 @@ def write_hook(path, config):
 
 def write_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".agent-resume-", delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                                     prefix=".agent-resume-", delete=False) as stream:
         stream.write(text)
         temp = Path(stream.name)
     if path.exists():
@@ -257,7 +277,7 @@ def agy_ours(block):
         return False
     for event in ("SessionStart", "PreInvocation"):
         for handler in block.get(event) or []:
-            if isinstance(handler, dict) and HOOK_TAG in str(handler.get("command", "")):
+            if isinstance(handler, dict) and our_command(handler.get("command", "")):
                 return True
     return False
 
@@ -288,7 +308,7 @@ def _kiro_ours(hook):
     if str(hook.get("name", "")).startswith("agent-resume-"):
         return True
     action = hook.get("action")
-    return isinstance(action, dict) and HOOK_TAG in str(action.get("command", ""))
+    return isinstance(action, dict) and our_command(action.get("command", ""))
 
 
 def add_kiro_hook(config, command):
@@ -337,7 +357,7 @@ def vacant(config):
 
 
 def pi_extension(script):
-    template = (ROOT / "scripts" / "pi_extension.js").read_text()
+    template = (ROOT / "scripts" / "pi_extension.js").read_text(encoding="utf-8")
     if "__SCRIPT__" not in template:
         raise ValueError("pi extension template has no __SCRIPT__ placeholder")
     return template.replace("__SCRIPT__", json.dumps(str(script)))
@@ -350,11 +370,11 @@ def pi_changes(home, script, remove):
         return []
     path = agent / "extensions" / "herdr-agent-resume.js"
     if remove:
-        if path.is_file() and "herdr-agent-resume pi session hook" in path.read_text():
+        if path.is_file() and "herdr-agent-resume pi session hook" in path.read_text(encoding="utf-8"):
             return [(path, None)]
         return []
     text = pi_extension(script)
-    if path.is_file() and path.read_text() == text:
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
         return []
     return [(path, text)]
 
@@ -376,7 +396,7 @@ def agent_configs(home):
         if not (home / folder).is_dir():
             continue
         path = home / folder / file
-        config = json.loads(path.read_text()) if path.exists() else {}
+        config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if not isinstance(config, dict):
             raise ValueError(f"{path} is not a JSON object")
         out.append((name, path, config, kind))
@@ -398,28 +418,30 @@ def main():
     home = args.home.expanduser().resolve()
     env = {**os.environ, "HERDR_APP_HOME": str(app)}
     keys_path = app / "keys.json"
-    snippet = json.loads((ROOT / "keys.json").read_text())
+    snippet = json.loads((ROOT / "keys.json").read_text(encoding="utf-8"))
     source = ROOT / "mods" / MOD_NAME
     destination = app / "mods" / MOD_NAME
     script = destination / "agent_resume.py"
     configs = agent_configs(home)
     if args.auto and args.no_auto:
         raise ValueError("--auto and --no-auto can't go together")
+    if args.auto and WINDOWS:
+        raise ValueError("Automatic resume (--auto) isn't available on Windows: press Ctrl+Shift+R after a restart. No files changed.")
     mode = "remove" if args.uninstall or args.no_auto else "add" if args.auto else "refresh"
     shells = shell_changes(home, script, mode)
     pi = pi_changes(home, script, args.uninstall)
 
     if args.uninstall:
-        keys = remove_keys(json.loads(keys_path.read_text()), snippet)
+        keys = remove_keys(json.loads(keys_path.read_text(encoding="utf-8")), snippet)
         edited = [(path, hook_edit(kind, config, None, True)) for _, path, config, kind in configs]
     else:
-        keys = merge_keys(json.loads(keys_path.read_text()), snippet)
+        keys = merge_keys(json.loads(keys_path.read_text(encoding="utf-8")), snippet)
         edited = [(path, hook_edit(kind, config, hook_command(script, name), False)) for name, path, config, kind in configs]
         if destination.exists():
             marker_path = destination / MARKER
             if not args.update or not marker_path.exists():
                 raise ValueError(f"{destination} already exists. Use --update only for this installer's own files.")
-            verify_installed(destination, json.loads(marker_path.read_text()))
+            verify_installed(destination, json.loads(marker_path.read_text(encoding="utf-8")))
         subprocess.run(["herdr-app", "check", str(source)], env=env, check=True)
     changes = [(path, new) for (path, new), (_, _, old, _) in zip(edited, configs) if new != old]
 
@@ -516,8 +538,8 @@ def main():
     print(f"Installed. Backup: {backup}")
 
     if not args.no_adopt:
-        adopted = subprocess.run(["python3", str(script), "adopt"], env={k: v for k, v in env.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")},
-                                 capture_output=True, text=True)
+        adopted = subprocess.run([*PYTHON, str(script), "adopt"], env={k: v for k, v in env.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")},
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
         try:
             for item in json.loads(adopted.stdout).get("adopted", []):
                 print(f"Noted the running Claude Code session in {item['where'] or item['terminal']}")
