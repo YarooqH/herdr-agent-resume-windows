@@ -1,21 +1,25 @@
 {
-  "name": "herdr-agent-resume",
-  "version": "0.4.2",
-  "description": "Bring coding-agent sessions back after a reboot, in the Herdr desktop app",
+  "name": "herdr-agent-resume-windows",
+  "version": "0.4.2-windows.1",
+  "description": "Bring coding-agent sessions back after a reboot in the Herdr desktop app, on Windows as well as Linux and macOS",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/thuanlm215/herdr-agent-resume.git"
+    "url": "https://github.com/YarooqH/herdr-agent-resume-windows.git"
   },
   "keywords": [
     "herdr",
-    "herdr-mod"
+    "herdr-mod",
+    "windows",
+    "claude-code",
+    "codex"
   ],
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
     "check": "herdr-app check mods/agent-resume",
-    "install:local": "python3 scripts/install.py"
+    "install:local": "python3 scripts/install.py",
+    "test:windows": "node --test tests/check-mode.test.mjs tests/summary.test.mjs && py -3 -m unittest discover -s tests -p test_*.py"
   }
 }

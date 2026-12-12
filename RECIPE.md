@@ -1,12 +1,12 @@
 # Agent resume
 
-Requires Herdr desktop 0.1.16 or newer. A mod check does not start a resume pass.
+Requires Herdr desktop 0.1.16 or newer. A mod check does not start a resume pass. Runs on Windows, Linux and macOS: this is [thuanlm215/herdr-agent-resume](https://github.com/thuanlm215/herdr-agent-resume) with Windows support added (see [On Windows](#on-windows)).
 
 Restarting the machine kills every agent. Herdr brings each terminal back as a bare shell in its last folder, but it never runs the program again, so the chat that was running there is gone. This mod brings it back: a small session hook notes which session runs in which terminal, and Ctrl+Shift+R types that agent's resume command into each terminal that lost its agent and sits at a shell. A toast says what came back.
 
 ![Agent resume](preview.png)
 
-(A real screenshot of a demo Herdr window after a core restart and Ctrl+Shift+R: Claude Code and Codex back on their conversations, the toast at the bottom right. The Claude plan was masked. The mod itself shows only the short popup and the toast.)
+(A real screenshot of Herdr on Windows 11 after Ctrl+Shift+R, cropped to the terminal: the resume command typed into PowerShell, a stand-in agent back on its session, the toast at the bottom right. The mod itself shows only the short popup and the toast.)
 
 ## What you see
 
@@ -60,7 +60,7 @@ Restarting the machine kills every agent. Herdr brings each terminal back as a b
 
 - `mods/agent-resume/mod.json`: `{"place": "none", "title": "Agent resume", "overlay": {"kind": "popup", "at": "top", "offset": 44, "width": 340, "height": 40, "frame": "none"}}`. Not a pane or a layout block: `mod.open:agent-resume` opens it as that popup.
 - `keys.json`: `{"global": {"ctrl-shift-r": "mod.open:agent-resume"}}`.
-- `main.js`: the popup view. `init` runs `exec("python3", [appHome() + "/mods/agent-resume/agent_resume.py", "resume"])` in `cx.spawn`, parses the JSON, posts `notify(summary(out))` and always ends with `closeOverlay(props().overlay)`. `render` is an `h_flex` with a `div().frames(SPIN, 80)` spinner and a `truncate()` label. Herdr functions: `exec`, `appHome`, `theme`, `props`, `closeOverlay`, `notify`.
+- `main.js`: the popup view. `init` runs `exec("python3", [appHome() + "/mods/agent-resume/agent_resume.py", "resume"], {timeout: 60000})` in `cx.spawn` (on Windows, when `window().platform` is `"windows"`, `exec("py", ["-3", script, "resume"], ...)`), parses the JSON, posts `notify(summary(out))` and always ends with `closeOverlay(props().overlay)`. `render` is an `h_flex` with a `div().frames(SPIN, 80)` spinner and a `truncate()` label. Herdr functions: `exec`, `appHome`, `theme`, `props`, `closeOverlay`, `notify`, `window`.
 - `summary.js`: the toast text, no `herdr` imports.
 - `agent_resume.py`: Python 3.8+, standard library only. Commands `hook`, `watch`, `resume`, `status` (a dry run), `here` (automatic resume), `adopt` (notes running Claude Code sessions from `~/.claude/sessions/<pid>.json`). It runs `hc` (`ls`, `get`, `label`, `send`), reads `/proc` (or `ps`, `sysctl`), and writes only `data/agent-resume/log.jsonl` (trimmed to 256 KiB) and lock files under `$XDG_RUNTIME_DIR`. It never reaches the network.
 - **Installing also needs the hooks.** For each agent whose directory already exists, append its hook after the ones already there (Codex trusts hooks by position), backing the file up first. Claude Code and Codex (and Grok, whose file is Claude-shaped) get one `SessionStart` group:
@@ -70,6 +70,19 @@ Restarting the machine kills every agent. Herdr brings each terminal back as a b
   ```
 
   (`hook codex` in Codex's file, `hook grok` in `~/.grok/hooks/agent-resume.json`.) Antigravity gets a named `agent-resume` block in `~/.gemini/config/hooks.json` with `SessionStart` and `PreInvocation`. Kiro V3 gets global `SessionStart` and `UserPromptSubmit` hooks in `~/.kiro/hooks/agent-resume.json`. The installer never creates or edits Kiro profiles or changes `chat.defaultAgent`; uninstall removes only this mod's global hooks. Pi gets the extension above, with the installed script path filled in. `scripts/install.py` does all of it: copy, key, the hooks, `adopt`; `--update`, `--uninstall`, `--dry-run`; `--auto` / `--no-auto` add or remove the shell startup block (backed up first; `--update` refreshes a block that's there). An `agent-resume.json` that holds nothing else is deleted on uninstall.
+
+## On Windows
+
+- **Processes** come from the Win32 API through `ctypes`, standard library only: a Toolhelp32 snapshot (`pid → ppid, exe`, cached 0.5 s), `GetProcessTimes` for start times, `NtQueryInformationProcess` class 60 plus `CommandLineToArgvW` for argv, `OpenProcess`/`GetExitCodeProcess` (259 = still running; access denied counts as alive) for `alive`, and `WaitForSingleObject` for the watcher. A parent created after its child is treated as gone (pid reuse). Never `os.kill(pid, 0)`: on Windows it sends Ctrl+C.
+- **Names** are lowercased with `.exe`, `.cmd`, `.bat`, `.ps1`, `.js`, `.mjs` and `.cjs` stripped. A `node`, `bun` or `deno` process is also named by its script (`codex.js` → `codex`) and by known package folders (`pi-coding-agent` → `pi`, `claude-code` → `claude`); its argv drops the runtime. `find_agent` climbs through same-named wrappers to the outermost one (`node codex.js` above `codex.exe`).
+- **Boot** is `winboot:<seconds since 1970 at boot>` from `GetTickCount64`; two Windows boot ids within 120 s are the same boot.
+- **Shells** add `powershell`, `pwsh` and `cmd`. The terminal's foreground program picks the command:
+  - PowerShell: `Set-Location -LiteralPath '<folder>'; if ($?) { $env:CLAUDE_CONFIG_DIR='<dir>'; claude --resume <id> <flags> }`, single quotes doubled. The folder must match `^(?:[A-Za-z]:\\|\\\\)` with no `"` or control character; a flag with a `"` or a backtick is left out.
+  - cmd: `cd /d "<folder>" && set "CLAUDE_CONFIG_DIR=<dir>" && claude --resume <id> <flags>`. The folder may not hold `%` either; a flag with `"%^&|<>` is left out.
+  - Kiro isn't resumed on Windows.
+- **Locks** use `msvcrt.locking` on files in `%TEMP%\herdr-agent-resume-<USERNAME>\`. The watcher is started with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` (without the last one if the job refuses). `hc` runs with `CREATE_NO_WINDOW` and UTF-8 output.
+- **Automatic resume** (`here`, `after`, `launch-kiro`) needs POSIX job control: on Windows they exit 0 and do nothing, and the installer refuses `--auto`.
+- **Installer**: hooks are `py -3 "C:/Users/<you>/.config/herdr-app/mods/agent-resume/agent_resume.py" hook <agent>`, forward slashes in double quotes, so they read the same in cmd, PowerShell and Git Bash. It recognizes its hooks quoted either way or unquoted. Every file is read and written as UTF-8 with LF line endings. `adopt` runs through `py -3`. The Pi extension picks `py -3` or `python3` from `process.platform`.
 
 ## Watch out
 
@@ -82,11 +95,13 @@ Restarting the machine kills every agent. Herdr brings each terminal back as a b
 - `claude --resume` may continue under a new id; the hook follows it.
 - A folder Claude Code hasn't been told to trust stops at its trust prompt.
 - Labels live in herdr-core with the terminal, so removing a terminal (`hc rm`) or closing its pane forgets the session too.
-- Tested on Linux only (Herdr app 0.1.10, herdr-core 0.1.15, Claude Code 2.1.316, Codex 0.165.0, fish 4). The macOS code paths (`ps`, `sysctl`, polling instead of `pidfd`) haven't run, and launch flags aren't kept there (no `/proc`).
+- Upstream was tested on Linux (Herdr app 0.1.10, herdr-core 0.1.15, Claude Code 2.1.316, Codex 0.165.0, fish 4). The macOS code paths (`ps`, `sysctl`, polling instead of `pidfd`) haven't run, and launch flags aren't kept there (no `/proc`).
+- On Windows 11 (Herdr app 0.1.21, herdr-core 0.1.23, Claude Code 2.1.346, Windows PowerShell 5.1): a real reboot brought a real Claude Code session back with Ctrl+Shift+R; a stand-in agent was noted, forgotten on exit and resumed with its flags. The real Codex, Grok, Antigravity and Pi hooks, and resuming into a live `cmd.exe`, haven't run on Windows.
 
 ## Done when
 
-- `herdr-app check mods/agent-resume` passes, `npm test` passes (Python and node tests), `herdr-app status` shows `errors: []`.
+- `herdr-app check mods/agent-resume` passes, `npm test` passes (Python and node tests; on Windows `py -3 -m unittest discover -s tests -p "test_*.py"`), `herdr-app status` shows `errors: []`.
+- On Windows: after a reboot, Ctrl+Shift+R types the PowerShell command into each restored terminal and the agents open on their conversations.
 - Starting `claude` in a Herdr terminal sets its `agent-resume` label; `/exit` removes it about 2 s later.
 - A Codex session's label appears after its first message.
 - `hc server stop`, then `hc server start` (run outside Herdr): each terminal comes back as a shell; Ctrl+Shift+R types the resume commands, the agents open on their conversations, and the toast reads "Resumed N agents". Pressing again says "No agent to resume".
